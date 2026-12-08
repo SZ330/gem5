@@ -1,0 +1,31 @@
+# -*- mode:python -*-
+#
+# CacheFlex L2/SPM gem5 model (see gem5_model/TRACE_SCHEMA.md).
+
+import os
+
+from gem5_scons import error
+
+Import('*')
+
+# Repository root: <root>/3rdparty/gem5/src/mem/cacheflex -> 5 levels up.
+_here = Dir('.').srcnode().abspath
+_repo_root = os.path.abspath(os.path.join(_here, *(['..'] * 5)))
+_generated = os.path.join(_repo_root, 'gem5_model', 'generated')
+
+if not os.path.isfile(os.path.join(_generated, 'cf_params.h')):
+    error(f"CacheFlex: generated header not found in {_generated}; "
+          "run scripts/gen_contracts.py")
+
+# cf_params.h is only included from .cc files (never from headers), so the
+# extra include path is needed only for these translation units.
+_cf_append = {'CPPPATH': [Dir(_generated)]}
+
+SimObject('CacheFlex.py', sim_objects=['CacheFlexL2', 'CacheFlexTraceDriver'])
+
+Source('cacheflex_l2.cc', append=_cf_append)
+Source('cacheflex_trace_driver.cc', append=_cf_append)
+Source('cf_json.cc')
+Source('cf_sha256.cc')
+
+DebugFlag('CacheFlex', "CacheFlex L2/SPM model and trace driver")
