@@ -125,6 +125,10 @@ class PySource(SourceFile):
         abspath = self.snode.abspath
         if not os.path.exists(abspath):
             abspath = self.tnode.abspath
+        # Build-cache portability: embed the path relative to the gem5 root
+        # so generated sources match across checkouts (M5_BUILD_CACHE hits).
+        # No functional change; only M5_OVERRIDE_PY_SOURCE reads it.
+        abspath = os.path.relpath(abspath, Dir('#').abspath)
 
         self.modpath = modpath
 
