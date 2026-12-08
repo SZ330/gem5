@@ -1,0 +1,12 @@
+# -*- mode:python -*-
+# CacheFlex L2/SPM performance model (see specs/GEM5_MODEL_SPEC.md)
+import os
+Import('*')
+
+# Constants generated from contracts/interface_registry.json by scripts/gen_contracts.py
+env.Append(CPPPATH=[os.path.normpath(os.path.join(Dir('#').abspath, '..', '..', 'gem5_model', 'generated'))])
+
+SimObject('CacheFlex.py', sim_objects=['CacheFlexL2', 'CacheFlexTraceDriver'])
+Source('cacheflex_l2.cc')
+Source('trace_driver.cc')
+DebugFlag('CacheFlex')
