@@ -574,7 +574,9 @@ CacheFlexL2::doSpmCp()
 
     const int way = findNormal(src);
     if (way >= 0) {
-        // Snoop: use the normal L2 line (dirty or not); state unchanged.
+        // Snoop: the L2 line holds the newest data (its dirty bit already
+        // covers any dirty L1D copy, which RTL folds into L2 as dirty);
+        // state unchanged.
         std::vector<uint8_t> copy(lineData(setOf(src), way),
                                   lineData(setOf(src), way) +
                                       cf::kBridgeBytes);
@@ -605,8 +607,11 @@ CacheFlexL2::doSpmWb()
     sendWrite(dst, slot);  // write-through to memory
     const int way = findNormal(dst);
     if (way >= 0) {
-        // Update the matching normal line in place; dirty bit unchanged.
+        // Update the matching normal line in place. It now equals memory,
+        // so it is clean (the dirty bit also stands for any L1D copy,
+        // which spm_wb invalidates).
         std::memcpy(lineData(setOf(dst), way), slot, cf::kBridgeBytes);
+        lines[lineIndex(setOf(dst), way)].dirty = false;
     }
     ++stats.spm_wb_ops;
     stats.spm_bytes_transferred += cf::kBridgeBytes;
