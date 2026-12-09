@@ -1,0 +1,27 @@
+# -*- mode:python -*-
+# CacheFlex L2/SPM performance model (CacheFlexL2 + CacheFlexTraceDriver).
+#
+# Geometry, fault codes and counter names come from the frozen interface
+# registry via the generated header gem5_model/generated/cf_params.h, which
+# lives outside the gem5 tree ('#' is 3rdparty/gem5).
+
+Import('*')
+
+import os
+
+cf_gen_dir = os.path.normpath(
+    os.path.join(Dir('#').abspath, '..', '..', 'gem5_model', 'generated'))
+if not os.path.isfile(os.path.join(cf_gen_dir, 'cf_params.h')):
+    raise SystemExit(
+        f"CacheFlex: generated header not found in {cf_gen_dir}; "
+        "run 'make contracts-check' from the repository root first.")
+env.Append(CPPPATH=[Dir(cf_gen_dir)])
+
+SimObject('CacheFlex.py', sim_objects=['CacheFlexL2', 'CacheFlexTraceDriver'])
+
+Source('cacheflex_l2.cc')
+Source('trace_driver.cc')
+Source('cf_util.cc')
+
+DebugFlag('CacheFlex', "CacheFlex L2/SPM model")
+DebugFlag('CacheFlexDriver', "CacheFlex trace driver")
