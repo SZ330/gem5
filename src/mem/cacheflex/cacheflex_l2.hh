@@ -1,50 +1,25 @@
 /*
- * CacheFlexL2: 512 KiB / 8-way / 1024-set / 64 B-line L2 whose ways can be
- * repurposed as a software-managed scratchpad (SPM). See
- * specs/GEM5_MODEL_SPEC.md and specs/ISA_ABI_SPEC.md.
+ * CacheFlexL2: 512 KiB / 8-way / 1024-set / 64 B CacheFlex L2 + SPM performance model.
  *
- * Timing model (all latencies are params, in L2 cycles):
- *  - Ops are accepted in order, at most one per cycle, up to max_inflight
- *    concurrently, and apply their functional effect at acceptance. Only an
- *    op waiting for a memory read (cache fill, SPM_CP miss) locks the L2
- *    set(s) it touches until the data returns; a later op touching a locked
- *    set stalls in order, except a CACHE_RD/WR to the very line being
- *    filled, which merges into the fill (MSHR secondary, counted as a hit).
- *    SPM_CONFIG / SPM_ALLOC / SPM_DEALLOC_* wait for the L2 to have no op in
- *    flight and block all later ops until they complete. All memory packets
- *    of an op are sent tag_latency after acceptance, so the mem_side FIFO is
- *    in acceptance order. Together this makes every op's functional effect
- *    identical to executing the trace strictly sequentially.
- *  - CACHE hit: tag_latency + data_latency. Miss: tag_latency, then a 64 B
- *    ReadReq over mem_side, then data_latency after the response. Dirty
- *    victims, dirty conversions and SPM_WB are posted 64 B WriteReqs issued
- *    tag_latency after acceptance (bounded by write_buffer).
- *  - SPM_LD/ST: spm_latency (+1 cycle per extra 64 B slot), +tag_latency if
- *    the access performs a first-touch conversion.
- *  - SPM_CP: conversion of the target slot, then a snoop of the source line
- *    in normal L2 ways (tag+data latency on a hit, ReadReq on a miss, never
- *    allocating), then spm_latency to write the slot.
- *  - SPM_WB: conversion, spm_latency + tag_latency; the memory write is
- *    posted and a resident normal copy of the line is updated (made clean).
- *  - SPM_DEALLOC_*: sweep of sweep_cycles_per_set * 1024 per returned way;
- *    completes when the sweep is done and every spill write has been acked.
+ * Operations are executed one at a time (the trace driver submits the next one when the previous one
+ * completes). Every op first pays the tag latency; normal hits add the data latency, direct SPM accesses
+ * pay the SPM latency instead. All memory traffic is real timing packets on mem_side: fills and
+ * spm_cp source reads block the op until the response arrives, write-backs / spm_wb / spills are
+ * posted (tracked until drained).
+ *
+ * Geometry, error codes and limits come from cf_params.h (generated from the CacheFlex registry).
  */
-
 #ifndef __MEM_CACHEFLEX_CACHEFLEX_L2_HH__
 #define __MEM_CACHEFLEX_CACHEFLEX_L2_HH__
 
 #include <array>
 #include <deque>
 #include <functional>
-#include <map>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "base/statistics.hh"
-#include "mem/cacheflex/cacheflex_util.hh"
 #include "mem/cacheflex/cf_params.h"
-#include "mem/packet.hh"
 #include "mem/port.hh"
 #include "params/CacheFlexL2.hh"
 #include "sim/clocked_object.hh"
@@ -52,180 +27,144 @@
 namespace gem5
 {
 
+enum class CfOpKind
+{
+    CacheRd, CacheWr, SpmConfig, SpmAlloc, SpmDeallocDiscard, SpmDeallocPreserve,
+    SpmLd, SpmSt, SpmCp, SpmWb
+};
+
+enum CfErr
+{
+    CF_OK = 0,
+    CF_ERR_ILLEGAL_BITMAP = cf_params::FAULT_ILLEGAL_BITMAP,
+    CF_ERR_MISALIGNED = cf_params::FAULT_MISALIGNED,
+    CF_ERR_OUT_OF_BOUNDS = cf_params::FAULT_OUT_OF_BOUNDS,
+    CF_ERR_BACKING_INVALID = cf_params::FAULT_BACKING_INVALID,
+    CF_ERR_NOT_ENABLED = cf_params::FAULT_NOT_ENABLED,
+};
+
+struct CfOp
+{
+    CfOpKind kind = CfOpKind::CacheRd;
+    Addr addr = 0;            // CACHE_*: address; SPM_CP: src; SPM_WB: dst
+    uint64_t spmOff = 0;
+    unsigned bytes = 8;       // CACHE_*: access size; bridges: 64
+    std::vector<uint8_t> wdata;
+    uint64_t wayMask = 0;
+    // SPM_CONFIG (each optional)
+    bool setBase = false, setBound = false, setBacking = false, setOwner = false, setEnable = false;
+    uint64_t base = 0, bound = 0, backing = 0, owner = 0;
+    bool enable = true;
+};
+
+struct CfResult
+{
+    int err = CF_OK;
+    std::vector<uint8_t> rdata;
+};
+
 class CacheFlexL2 : public ClockedObject
 {
   public:
-    using DoneCb = std::function<void(uint64_t, cacheflex::Result &&)>;
-    using RetryCb = std::function<void()>;
+    using Done = std::function<void(const CfResult &)>;
 
-    static constexpr unsigned NUM_SETS = cf_params::L2_SETS;
-    static constexpr unsigned NUM_WAYS = cf_params::L2_WAYS;
-    static constexpr unsigned LINE = cf_params::L2_LINE_BYTES;
-    static constexpr uint64_t WAY_BYTES = cf_params::L2_WAY_BYTES;
+    CacheFlexL2(const CacheFlexL2Params &p);
+    Port &getPort(const std::string &if_name, PortID idx = InvalidPortID) override;
 
-    PARAMS(CacheFlexL2);
-    CacheFlexL2(const Params &p);
-
-    Port &getPort(const std::string &if_name,
-                  PortID idx = InvalidPortID) override;
-    void init() override;
-
-    void setCallbacks(DoneCb done, RetryCb retry);
-    /** Offer an op; returns false if it cannot be accepted this cycle (the
-     *  retry callback is invoked when resources free up). */
-    bool tryIssue(const cacheflex::Op &op);
-    /** Invoke cb once no op is in flight and all memory traffic is done. */
-    void notifyWhenIdle(std::function<void()> cb);
+    /** Start an op; 'done' is called (from an event) when it completes. Only one op at a time. */
+    void submit(const CfOp &op, Done done);
+    bool busy() const { return opBusy; }
+    /** All posted writes acknowledged. */
+    bool drained() const { return outstandingWrites == 0 && sendQueue.empty(); }
+    void notifyWhenDrained(std::function<void()> cb);
 
     unsigned vlenBits() const { return vlen; }
-    unsigned spanBytes() const { return vlen / 8; }
-    uint64_t physBase() const { return params().phys_base; }
-    uint64_t memSize() const { return params().mem_size; }
-
-    /** The 12 architectural counters (registry order). */
-    std::vector<std::pair<std::string, uint64_t>> counterValues() const;
-    /** spm_bytes_transferred, mem_read_bytes, mem_write_bytes. */
-    std::vector<std::pair<std::string, uint64_t>> extraValues() const;
+    /** Architectural/structural counters for the receipt, in registry order. */
+    std::vector<std::pair<std::string, uint64_t>> counters() const;
+    uint64_t memReadBytes() const { return stats.mem_read_bytes.value(); }
+    uint64_t memWriteBytes() const { return stats.mem_write_bytes.value(); }
 
   private:
-    struct Line
-    {
-        uint64_t lineAddr = 0;   // trace physical address >> 6
-        bool valid = false;
-        bool dirty = false;
-        bool isSpm = false;      // 'X' state
-        uint8_t owner = 0;
-        std::array<uint8_t, cf_params::L2_LINE_BYTES> data{};
-    };
+    static constexpr unsigned Ways = cf_params::L2_WAYS;
+    static constexpr unsigned Sets = cf_params::L2_SETS;
+    static constexpr unsigned Line = cf_params::L2_LINE_BYTES;
+    static constexpr uint64_t WayBytes = cf_params::L2_WAY_BYTES;
 
-    struct OpCtx
+    struct Block
     {
-        cacheflex::Op op;
-        cacheflex::Result res;
-        std::vector<unsigned> sets;
-        bool global = false;
-        std::function<void(const uint8_t *)> onRead;
-        unsigned pendingWrites = 0;   // tracked writes (dealloc spills)
-        bool locked = false;          // holds busySet locks (pending read)
-        bool isFill = false;          // CACHE miss fill (mergeable)
-        uint64_t fillLine = 0;
-        unsigned fillWay = 0;
-        std::vector<OpCtx *> secondaries;   // merged same-line CACHE ops
-        bool sweepDone = true;
-        bool finishing = false;
+        bool valid = false, dirty = false, spm = false;
+        uint8_t owner = 0;
+        Addr tag = 0;                       // line address for normal lines
+        std::array<uint8_t, Line> data{};
     };
 
     class MemSidePort : public RequestPort
     {
       public:
-        MemSidePort(const std::string &name, CacheFlexL2 &o)
-            : RequestPort(name), owner(o) {}
+        MemSidePort(const std::string &name, CacheFlexL2 *o) : RequestPort(name), owner(o) {}
       protected:
-        bool recvTimingResp(PacketPtr pkt) override
-        { return owner.recvTimingResp(pkt); }
-        void recvReqRetry() override { owner.recvReqRetry(); }
+        bool recvTimingResp(PacketPtr pkt) override { return owner->recvResp(pkt); }
+        void recvReqRetry() override { owner->trySend(); }
       private:
-        CacheFlexL2 &owner;
+        CacheFlexL2 *owner;
     };
 
-    struct MemSenderState : public Packet::SenderState
-    {
-        OpCtx *ctx;   // non-null only for writes whose ack the op awaits,
-                      // and for reads (whose data the op consumes)
-        explicit MemSenderState(OpCtx *c) : ctx(c) {}
-    };
-
-    // ---- functional helpers
-    int lookup(unsigned set, uint64_t lineAddr) const;
-    unsigned pickVictim(unsigned set) const;
-    void plruTouch(unsigned set, unsigned way);
-    bool slotLoc(uint64_t spmOff, unsigned &way, unsigned &set) const;
-    unsigned wayRank(unsigned way) const;
-    /** Lazy first-touch conversion; returns true if a conversion happened. */
-    bool touchSlot(unsigned way, unsigned set, Tick memWhen);
-    int checkSpmData(const cacheflex::Op &op, unsigned span) const;
-    void updateResidentCopy(uint64_t addr, const uint8_t *data);
-    static unsigned setOf(uint64_t addr) { return (addr / LINE) % NUM_SETS; }
-
-    // ---- op execution
-    void execute(OpCtx *ctx);
-    void execCache(OpCtx *ctx);
-    void execSpmLdSt(OpCtx *ctx);
-    void execSpmCp(OpCtx *ctx);
-    void execSpmWb(OpCtx *ctx);
-    void execConfig(OpCtx *ctx);
-    void execAlloc(OpCtx *ctx);
-    void execDealloc(OpCtx *ctx);
-    void finishAt(OpCtx *ctx, Tick when);
-    void complete(OpCtx *ctx);
-    void maybeFinishDealloc(OpCtx *ctx);
-    void lockSets(OpCtx *ctx);
-    void unlockSets(OpCtx *ctx);
-
-    // ---- memory side
-    void sendMem(bool isWrite, uint64_t traceAddr, const uint8_t *data,
-                 Tick when, OpCtx *ctx);
-    void processSendEvent();
-    void flushDueSends();
-    void trySend();
-    bool recvTimingResp(PacketPtr pkt);
-    void recvReqRetry();
-    void checkIdle();
-    bool isIdle() const;
-
+    // ---- configuration / state
     const unsigned vlen;
-    const Cycles tagLat, dataLat, spmLat, checkLat, mgmtLat, sweepPerSet;
-    const unsigned maxInflight, writeBufferMax;
+    const Cycles tagLat, dataLat, spmLat, convLat;
+    const Addr memBase;
+    const uint64_t memSize;
     RequestorID requestorId;
     MemSidePort memPort;
+    std::vector<Block> blocks;                  // Sets x Ways
+    std::vector<uint8_t> plru;                  // 7 tree bits per set
+    uint8_t wayMap = 0, owner = 0;
+    bool enabled = false;
+    uint64_t spmBase = 0, spmBound = 0, backing = 0;
 
-    std::vector<std::array<Line, cf_params::L2_WAYS>> lines;
-    std::vector<uint8_t> plru;
-    std::vector<uint16_t> busySet;
-    std::map<uint64_t, OpCtx *> fillMap;   // line address -> primary fill
-    bool globalBusy = false;
-    unsigned inflight = 0;
+    // ---- op in flight
+    bool opBusy = false;
+    CfOp cur;
+    CfResult curRes;
+    Done curDone;
+    Cycles opCycles{0};                         // latency accumulated by the op itself
+    std::function<void(const uint8_t *)> readCont;
+    PacketPtr readPkt = nullptr;
 
-    // SPM control state
-    bool spmEnable = false;
-    uint8_t ownerId = 0;
-    uint64_t spmBase = 0, spmBound = 0, backingBase = 0;
-    uint8_t wayMap = 0;
+    // ---- memory traffic
+    std::deque<PacketPtr> sendQueue;
+    unsigned outstandingWrites = 0;
+    std::vector<std::function<void()>> drainWaiters;
 
-    // memory traffic
-    std::multimap<Tick, PacketPtr> pendingSends;
-    std::deque<PacketPtr> memQueue;
-    bool waitingRetry = false;
-    unsigned readsOutstanding = 0, writesOutstanding = 0;
-    EventFunctionWrapper sendEvent;
+    Block &blk(unsigned set, unsigned way) { return blocks[set * Ways + way]; }
+    static unsigned setOf(Addr a) { return (a / Line) % Sets; }
+    int lookup(Addr line) const;
+    unsigned victim(unsigned set);
+    void touchPlru(unsigned set, unsigned way);
+    bool spmSlot(uint64_t off, unsigned &set, unsigned &way) const;
+    void convert(unsigned set, unsigned way);
+    void spillOrUpdate(Addr line, const uint8_t *data);
 
-    DoneCb doneCb;
-    RetryCb retryCb;
-    std::vector<std::function<void()>> idleCbs;
+    void execute();
+    void finish();
+    void memRead(Addr line, std::function<void(const uint8_t *)> cont);
+    void memWrite(Addr line, const uint8_t *data);
+    void trySend();
+    bool recvResp(PacketPtr pkt);
+    void checkDrained();
 
-    struct CFStats : public statistics::Group
+    void doCache();
+    void doSpmData();
+    void doDealloc(bool preserve);
+    int checkData(uint64_t off, unsigned span) const;
+
+    struct CfStats : public statistics::Group
     {
-        CFStats(CacheFlexL2 &l2);
-        statistics::Scalar cache_reads;
-        statistics::Scalar cache_writes;
-        statistics::Scalar cache_hits;
-        statistics::Scalar cache_misses;
-        statistics::Scalar cache_dirty_evictions;
-        statistics::Scalar spm_loads;
-        statistics::Scalar spm_stores;
-        statistics::Scalar spm_cp_ops;
-        statistics::Scalar spm_wb_ops;
-        statistics::Scalar conv_clean;
-        statistics::Scalar conv_dirty;
-        statistics::Scalar dealloc_spills;
-        statistics::Scalar spm_bytes_transferred;
-        statistics::Scalar mem_read_bytes;
-        statistics::Scalar mem_write_bytes;
-        statistics::Scalar op_faults;
-        statistics::Formula cache_miss_rate;
+        CfStats(statistics::Group *parent);
+        statistics::Scalar cache_reads, cache_writes, cache_hits, cache_misses, cache_dirty_evictions,
+            spm_loads, spm_stores, spm_cp_ops, spm_wb_ops, conv_clean, conv_dirty, dealloc_spills,
+            spm_bytes_transferred, mem_read_bytes, mem_write_bytes, faults;
     } stats;
-
-    std::vector<std::pair<std::string, const statistics::Scalar *>> ctrTable;
 };
 
 } // namespace gem5

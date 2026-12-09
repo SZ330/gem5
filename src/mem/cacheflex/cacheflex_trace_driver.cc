@@ -1,525 +1,273 @@
 #include "mem/cacheflex/cacheflex_trace_driver.hh"
 
+#include <cstdio>
 #include <fstream>
-#include <iomanip>
+#include <map>
 #include <sstream>
 
 #include "base/logging.hh"
-#include "base/trace.hh"
-#include "debug/CacheFlex.hh"
 #include "sim/sim_exit.hh"
 
 namespace gem5
 {
 
-using namespace cacheflex;
-
 namespace
 {
 
-std::string
-jsonEscape(const std::string &s)
+std::vector<uint8_t>
+hexBytesLE(const std::string &s)
 {
-    std::string o;
-    for (char c : s) {
-        switch (c) {
-          case '"': o += "\\\""; break;
-          case '\\': o += "\\\\"; break;
-          case '\n': o += "\\n"; break;
-          case '\t': o += "\\t"; break;
-          default:
-            if ((unsigned char)c < 0x20) {
-                char b[8];
-                snprintf(b, sizeof(b), "\\u%04x", c);
-                o += b;
-            } else {
-                o += c;
-            }
-        }
+    // "0x..." with N hex digits -> ceil(N/2) bytes, little-endian (lowest byte = last two digits)
+    std::string h = s.rfind("0x", 0) == 0 || s.rfind("0X", 0) == 0 ? s.substr(2) : s;
+    if (h.size() % 2) h = "0" + h;
+    std::vector<uint8_t> v(h.size() / 2);
+    for (size_t i = 0; i < v.size(); i++)
+        v[i] = static_cast<uint8_t>(std::stoul(h.substr(h.size() - 2 * (i + 1), 2), nullptr, 16));
+    return v;
+}
+
+uint64_t num(const std::string &s) { return std::stoull(s, nullptr, 0); }
+
+int
+errCode(const std::string &s)
+{
+    static const std::map<std::string, int> m = {
+        {"none", CF_OK}, {"ILLEGAL_BITMAP", CF_ERR_ILLEGAL_BITMAP}, {"MISALIGNED", CF_ERR_MISALIGNED},
+        {"OUT_OF_BOUNDS", CF_ERR_OUT_OF_BOUNDS}, {"BACKING_INVALID", CF_ERR_BACKING_INVALID},
+        {"NOT_ENABLED", CF_ERR_NOT_ENABLED}};
+    auto it = m.find(s);
+    fatal_if(it == m.end(), "CacheFlexTraceDriver: unknown error name %s", s);
+    return it->second;
+}
+
+const char *
+errName(int e)
+{
+    switch (e) {
+      case CF_OK: return "none";
+      case CF_ERR_ILLEGAL_BITMAP: return "ILLEGAL_BITMAP";
+      case CF_ERR_MISALIGNED: return "MISALIGNED";
+      case CF_ERR_OUT_OF_BOUNDS: return "OUT_OF_BOUNDS";
+      case CF_ERR_BACKING_INVALID: return "BACKING_INVALID";
+      case CF_ERR_NOT_ENABLED: return "NOT_ENABLED";
+      default: return "?";
     }
-    return o;
 }
 
 } // anonymous namespace
 
-CacheFlexTraceDriver::CacheFlexTraceDriver(const Params &p)
-    : ClockedObject(p), l2(p.l2),
-      issueEvent([this] { processIssue(); }, name() + ".issue"),
-      watchdogEvent([this] { checkWatchdog(); }, name() + ".watchdog")
+CacheFlexTraceDriver::CacheFlexTraceDriver(const CacheFlexTraceDriverParams &p)
+    : ClockedObject(p), l2(p.l2), opFile(p.op_file), outFile(p.out_file), traceName(p.trace_name),
+      mode(p.mode)
 {
-    fatal_if(!l2, "CacheFlexTraceDriver needs an l2");
-    fatal_if(p.max_outstanding == 0, "max_outstanding must be >= 1");
+    load();
 }
 
 void
-CacheFlexTraceDriver::init()
+CacheFlexTraceDriver::load()
 {
-    ClockedObject::init();
-    parseTrace();
-    l2->setCallbacks(
-        [this](uint64_t seq, Result &&r) { opDone(seq, std::move(r)); },
-        [this] { scheduleIssue(); });
+    static const std::map<std::string, CfOpKind> kinds = {
+        {"CACHE_RD", CfOpKind::CacheRd}, {"CACHE_WR", CfOpKind::CacheWr}, {"SPM_CONFIG", CfOpKind::SpmConfig},
+        {"SPM_ALLOC", CfOpKind::SpmAlloc}, {"SPM_DEALLOC_DISCARD", CfOpKind::SpmDeallocDiscard},
+        {"SPM_DEALLOC_PRESERVE", CfOpKind::SpmDeallocPreserve}, {"SPM_LD", CfOpKind::SpmLd},
+        {"SPM_ST", CfOpKind::SpmSt}, {"SPM_CP", CfOpKind::SpmCp}, {"SPM_WB", CfOpKind::SpmWb}};
+    std::ifstream in(opFile);
+    fatal_if(!in, "CacheFlexTraceDriver: cannot open %s", opFile);
+    std::string ln;
+    unsigned lineNo = 0;
+    while (std::getline(in, ln)) {
+        lineNo++;
+        std::istringstream ss(ln);
+        std::string tok;
+        std::map<std::string, std::string> kv;
+        while (ss >> tok) {
+            auto eq = tok.find('=');
+            if (eq != std::string::npos) kv[tok.substr(0, eq)] = tok.substr(eq + 1);
+        }
+        if (!kv.count("op")) continue;
+        auto k = kinds.find(kv["op"]);
+        fatal_if(k == kinds.end(), "CacheFlexTraceDriver: unknown op %s (line %u)", kv["op"], lineNo);
+        Entry e;
+        e.opName = kv["op"];
+        e.line = kv.count("line") ? num(kv["line"]) : lineNo;
+        CfOp &o = e.op;
+        o.kind = k->second;
+        if (kv.count("addr")) o.addr = num(kv["addr"]);
+        if (kv.count("src_addr")) o.addr = num(kv["src_addr"]);
+        if (kv.count("dst_addr")) o.addr = num(kv["dst_addr"]);
+        if (kv.count("spm_off")) o.spmOff = num(kv["spm_off"]);
+        if (kv.count("wdata")) o.wdata = hexBytesLE(kv["wdata"]);
+        o.bytes = kv.count("bytes") ? num(kv["bytes"]) : kv.count("size") ? num(kv["size"])
+                : (o.kind == CfOpKind::CacheWr && !o.wdata.empty()) ? o.wdata.size() : 8;
+        if (kv.count("way_mask")) o.wayMask = num(kv["way_mask"]);
+        if (kv.count("base")) { o.setBase = true; o.base = num(kv["base"]); }
+        if (kv.count("bound")) { o.setBound = true; o.bound = num(kv["bound"]); }
+        if (kv.count("backing_base")) { o.setBacking = true; o.backing = num(kv["backing_base"]); }
+        if (kv.count("owner_id")) { o.setOwner = true; o.owner = num(kv["owner_id"]); }
+        if (o.kind == CfOpKind::SpmConfig) { o.setEnable = true; o.enable = !kv.count("enable") || kv["enable"] != "0"; }
+        if (kv.count("repeat")) e.repeat = num(kv["repeat"]);
+        if (kv.count("stride")) e.stride = std::stoll(kv["stride"], nullptr, 0);
+        if (kv.count("spm_stride")) e.spmStride = std::stoll(kv["spm_stride"], nullptr, 0);
+        if (kv.count("expect_err")) { e.hasExpectErr = true; e.expectErr = errCode(kv["expect_err"]); }
+        if (kv.count("expect_rdata")) e.expectRdata = hexBytesLE(kv["expect_rdata"]);
+        entries.push_back(std::move(e));
+    }
 }
 
 void
 CacheFlexTraceDriver::startup()
 {
-    ClockedObject::startup();
-    schedule(issueEvent, clockEdge());
-    schedule(watchdogEvent, clockEdge(params().watchdog_cycles));
+    shaInit();
+    startTick = curTick();
+    schedule(new EventFunctionWrapper([this] { issueNext(); }, name() + ".start", true), clockEdge(Cycles(1)));
 }
-
-// ------------------------------------------------------------- parsing
 
 void
-CacheFlexTraceDriver::parseTrace()
+CacheFlexTraceDriver::issueNext()
 {
-    std::ifstream f(params().trace_file);
-    fatal_if(!f, "cannot open trace %s", params().trace_file);
-    std::string line;
-    unsigned lineNo = 0;
-    std::vector<size_t> open;
-    while (std::getline(f, line)) {
-        lineNo++;
-        size_t a = line.find_first_not_of(" \t\r");
-        if (a == std::string::npos || line[a] == '#')
-            continue;
-        JObj o;
-        std::string err;
-        fatal_if(!parseFlatJson(line.substr(a), o, err),
-                 "%s:%u: JSON error: %s", params().trace_file, lineNo, err);
-        auto it = o.find("op");
-        fatal_if(it == o.end() || it->second.kind != JVal::Str,
-                 "%s:%u: missing \"op\"", params().trace_file, lineNo);
-        if (it->second.str == "META")
-            continue;   // free-form metadata, ignored by the driver
-        Cmd c = parseLine(o, lineNo);
-        if (c.kind == Kind::LoopBegin) {
-            open.push_back(prog.size());
-        } else if (c.kind == Kind::LoopEnd) {
-            fatal_if(open.empty(), "%s:%u: LOOP_END without LOOP_BEGIN",
-                     params().trace_file, lineNo);
-            c.match = open.back();
-            prog[open.back()].match = prog.size();
-            open.pop_back();
-        }
-        prog.push_back(std::move(c));
+    while (idx < entries.size() && rep >= entries[idx].repeat) { idx++; rep = 0; }
+    if (idx >= entries.size()) {
+        l2->notifyWhenDrained([this] { finishRun(); });
+        return;
     }
-    fatal_if(!open.empty(), "%s: unterminated LOOP_BEGIN",
-             params().trace_file);
-    inform("CacheFlexTraceDriver: %llu trace commands from %s",
-           (unsigned long long)prog.size(),
-           params().trace_file);
+    Entry &e = entries[idx];
+    CfOp op = e.op;
+    op.addr += e.stride * int64_t(rep);
+    op.spmOff += e.spmStride * int64_t(rep);
+    l2->submit(op, [this](const CfResult &r) { onDone(r); });
 }
 
-CacheFlexTraceDriver::Cmd
-CacheFlexTraceDriver::parseLine(const JObj &o, unsigned lineNo)
+void
+CacheFlexTraceDriver::onDone(const CfResult &r)
 {
-    const std::string &file = params().trace_file;
-    Cmd c;
-    c.lineNo = lineNo;
-    const std::string opn = o.at("op").str;
-
-    auto has = [&](const char *k) {
-        auto it = o.find(k);
-        return it != o.end() && it->second.kind != JVal::Null;
-    };
-    auto num = [&](const char *k) {
-        uint64_t v = 0;
-        fatal_if(!jvalToU64(o.at(k), v), "%s:%u: bad number for '%s'", file,
-                 lineNo, k);
-        return v;
-    };
-    auto need = [&](const char *k) {
-        fatal_if(!has(k), "%s:%u: %s needs '%s'", file, lineNo, opn, k);
-        return num(k);
-    };
-    auto hex = [&](const char *k) {
-        std::vector<uint8_t> b;
-        fatal_if(o.at(k).kind != JVal::Str || !hexToBytesLE(o.at(k).str, b),
-                 "%s:%u: bad hex for '%s'", file, lineNo, k);
-        return b;
-    };
-    auto replicate = [&](std::vector<uint8_t> b, unsigned n) {
-        fatal_if(b.empty() || b.size() > n,
-                 "%s:%u: wdata of %zu bytes does not fit %u bytes", file,
-                 lineNo, b.size(), n);
-        std::vector<uint8_t> out(n);
-        for (unsigned i = 0; i < n; i++)
-            out[i] = b[i % b.size()];
-        return out;
-    };
-
-    if (opn == "LOOP_BEGIN") {
-        c.kind = Kind::LoopBegin;
-        c.count = need("count");
-        if (has("stride")) c.stride = num("stride");
-        if (has("spm_stride")) c.spmStride = num("spm_stride");
-        return c;
+    Entry &e = entries[idx];
+    opsExecuted++;
+    if (r.err) faultsSeen++;
+    int want = e.hasExpectErr ? e.expectErr : CF_OK;
+    char msg[256];
+    if (r.err != want && failures.size() < 50) {
+        std::snprintf(msg, sizeof msg, "line %u %s rep %u: error %s expected %s", e.line, e.opName.c_str(), rep,
+                      errName(r.err), errName(want));
+        failures.push_back(msg);
     }
-    if (opn == "LOOP_END") {
-        c.kind = Kind::LoopEnd;
-        return c;
-    }
-
-    Op &op = c.op;
-    op.type = opFromName(opn);
-    fatal_if(op.type == OpType::NumOps, "%s:%u: unknown op '%s'", file,
-             lineNo, opn);
-    if (has("repeat")) c.repeat = num("repeat");
-    if (has("stride")) c.stride = num("stride");
-    if (has("spm_stride")) c.spmStride = num("spm_stride");
-    if (has("dep")) c.dep = o.at("dep").kind == JVal::Bool && o.at("dep").b;
-    for (int d = 0; d < Cmd::MAX_LDEPTH; d++) {
-        std::string ks = "lstride" + std::to_string(d);
-        std::string kp = "lspm" + std::to_string(d);
-        if (has(ks.c_str())) {
-            c.hasLStride[d] = true;
-            c.lstride[d] = num(ks.c_str());
-        }
-        if (has(kp.c_str())) {
-            c.hasLSpm[d] = true;
-            c.lspm[d] = num(kp.c_str());
-        }
-    }
-
-    switch (op.type) {
-      case OpType::CacheRd:
-      case OpType::CacheWr: {
-        op.addr = need("addr");
-        std::vector<uint8_t> wd;
-        if (op.type == OpType::CacheWr) {
-            fatal_if(!has("wdata"), "%s:%u: CACHE_WR needs wdata", file,
-                     lineNo);
-            wd = hex("wdata");
-        }
-        op.size = has("size") ? num("size")
-                              : (wd.empty() ? 8 : (unsigned)wd.size());
-        fatal_if(op.size == 0 || op.size > CacheFlexL2::LINE,
-                 "%s:%u: bad size %u", file, lineNo, op.size);
-        if (op.type == OpType::CacheWr) {
-            op.wdata = replicate(wd, op.size);
-            op.wmask.assign(op.size, 1);
-            if (has("wstrb")) {
-                uint64_t s = 0;
-                std::vector<uint8_t> sb = hex("wstrb");
-                for (size_t i = 0; i < sb.size() && i < 8; i++)
-                    s |= (uint64_t)sb[i] << (8 * i);
-                for (unsigned i = 0; i < op.size; i++)
-                    op.wmask[i] = (i < 64) ? ((s >> i) & 1) : 1;
+    bool isRead = e.op.kind == CfOpKind::CacheRd || e.op.kind == CfOpKind::SpmLd;
+    if (isRead && r.err == CF_OK) {
+        shaUpdate(r.rdata.data(), r.rdata.size());
+        if (!e.expectRdata.empty()) {
+            bool ok = true;
+            // expect_rdata gives the leading bytes of the returned data (little-endian hex)
+            if (e.expectRdata.size() > r.rdata.size()) ok = false;
+            for (size_t i = 0; ok && i < e.expectRdata.size(); i++)
+                if (r.rdata[i] != e.expectRdata[i]) ok = false;
+            if (!ok && failures.size() < 50) {
+                std::string got;
+                for (size_t i = std::min<size_t>(r.rdata.size(), 8); i-- > 0;) {
+                    char b[3]; std::snprintf(b, 3, "%02x", r.rdata[i]); got += b;
+                }
+                std::snprintf(msg, sizeof msg, "line %u %s rep %u: rdata 0x%s mismatch", e.line, e.opName.c_str(),
+                              rep, got.c_str());
+                failures.push_back(msg);
             }
         }
-        break;
-      }
-      case OpType::SpmConfig:
-        if (has("backing_base")) {
-            op.hasBacking = true; op.backing = num("backing_base");
-        }
-        if (has("base")) { op.hasBase = true; op.base = num("base"); }
-        if (has("bound")) { op.hasBound = true; op.bound = num("bound"); }
-        if (has("owner_id")) {
-            op.hasOwner = true; op.owner = num("owner_id");
-        }
-        if (has("enable")) {
-            op.hasEnable = true;
-            const JVal &v = o.at("enable");
-            op.enable = v.kind == JVal::Bool ? v.b : num("enable") != 0;
-        }
-        break;
-      case OpType::SpmAlloc:
-      case OpType::SpmDeallocDiscard:
-      case OpType::SpmDeallocPreserve:
-        op.wayMask = need("way_mask");
-        break;
-      case OpType::SpmLd:
-        op.spmOff = need("spm_off");
-        break;
-      case OpType::SpmSt:
-        op.spmOff = need("spm_off");
-        fatal_if(!has("wdata"), "%s:%u: SPM_ST needs wdata", file, lineNo);
-        op.wdata = replicate(hex("wdata"), l2->spanBytes());
-        break;
-      case OpType::SpmCp:
-        op.addr = need("src_addr");
-        op.spmOff = need("spm_off");
-        op.bytes = has("bytes") ? num("bytes") : cf_params::BRIDGE_BYTES;
-        break;
-      case OpType::SpmWb:
-        op.addr = need("dst_addr");
-        op.spmOff = need("spm_off");
-        op.bytes = has("bytes") ? num("bytes") : cf_params::BRIDGE_BYTES;
-        break;
-      default:
-        break;
     }
-
-    if (has("expect_err")) {
-        const JVal &v = o.at("expect_err");
-        fatal_if(v.kind != JVal::Str, "%s:%u: expect_err must be a string "
-                 "or null", file, lineNo);
-        c.expErr = errFromName(v.str);
-        fatal_if(c.expErr < 0, "%s:%u: unknown fault '%s'", file, lineNo,
-                 v.str);
-    }
-    if (has("expect_rdata")) {
-        c.hasExpRdata = true;
-        c.expRdata = hex("expect_rdata");
-    }
-    if (has("expect_rd")) {
-        c.hasExpRd = true;
-        c.expRd = num("expect_rd");
-    }
-    return c;
-}
-
-// --------------------------------------------------------- interpreter
-
-bool
-CacheFlexTraceDriver::fetch(Op &op, const Cmd *&cmd)
-{
-    while (pc < prog.size()) {
-        const Cmd &c = prog[pc];
-        if (c.kind == Kind::LoopBegin) {
-            if (c.count == 0) {
-                pc = c.match + 1;
-            } else {
-                loops.push_back({pc, 0, c.count});
-                pc++;
-            }
-            continue;
-        }
-        if (c.kind == Kind::LoopEnd) {
-            LoopFrame &f = loops.back();
-            if (++f.iter < f.count) {
-                pc = f.begin + 1;
-            } else {
-                loops.pop_back();
-                pc++;
-            }
-            continue;
-        }
-        if (c.repeat == 0) {
-            pc++;
-            continue;
-        }
-        op = c.op;
-        uint64_t addOff = rep * c.stride, addSpm = rep * c.spmStride;
-        for (size_t i = 0; i < loops.size(); i++) {
-            const LoopFrame &f = loops[i];
-            const size_t d = loops.size() - 1 - i;
-            const bool ovS = d < (size_t)Cmd::MAX_LDEPTH && c.hasLStride[d];
-            const bool ovP = d < (size_t)Cmd::MAX_LDEPTH && c.hasLSpm[d];
-            addOff += f.iter * (ovS ? c.lstride[d] : prog[f.begin].stride);
-            addSpm += f.iter * (ovP ? c.lspm[d] : prog[f.begin].spmStride);
-        }
-        if (op.type == OpType::CacheRd || op.type == OpType::CacheWr ||
-            op.type == OpType::SpmCp || op.type == OpType::SpmWb)
-            op.addr += addOff;
-        if (op.type == OpType::SpmLd || op.type == OpType::SpmSt ||
-            op.type == OpType::SpmCp || op.type == OpType::SpmWb)
-            op.spmOff += addSpm;
-        if (op.type == OpType::CacheRd || op.type == OpType::CacheWr) {
-            fatal_if(op.addr % CacheFlexL2::LINE + op.size >
-                     CacheFlexL2::LINE,
-                     "%s:%u: access %#x+%u crosses a 64 B line",
-                     params().trace_file, c.lineNo, op.addr, op.size);
-        }
-        cmd = &c;
-        if (++rep >= c.repeat) {
-            rep = 0;
-            pc++;
-        }
-        return true;
-    }
-    return false;
+    rep++;
+    issueNext();
 }
 
 void
-CacheFlexTraceDriver::scheduleIssue()
+CacheFlexTraceDriver::finishRun()
 {
-    if (!issueEvent.scheduled() && !finished)
-        schedule(issueEvent, clockEdge(Cycles(1)));
+    const Tick ticks = curTick() - startTick;
+    std::ofstream o(outFile);
+    fatal_if(!o, "CacheFlexTraceDriver: cannot write %s", outFile);
+    o << "{\n  \"engine\": \"gem5\",\n  \"vlen_bits\": " << l2->vlenBits() << ",\n  \"mode\": \"" << mode
+      << "\",\n  \"trace\": \"" << traceName << "\",\n  \"ops_executed\": " << opsExecuted
+      << ",\n  \"faults\": " << faultsSeen << ",\n  \"cycles\": " << ticks / l2->clockPeriod()
+      << ",\n  \"sim_ticks\": " << ticks << ",\n  \"data_checksum_sha256\": \"" << shaFinal()
+      << "\",\n  \"dram_read_bytes\": " << l2->memReadBytes() << ",\n  \"dram_write_bytes\": "
+      << l2->memWriteBytes() << ",\n  \"counters\": {";
+    auto c = l2->counters();
+    for (size_t i = 0; i < c.size(); i++)
+        o << (i ? ", " : "") << "\"" << c[i].first << "\": " << c[i].second;
+    o << "},\n  \"expect_failures\": [";
+    for (size_t i = 0; i < failures.size(); i++) o << (i ? ", " : "") << "\"" << failures[i] << "\"";
+    o << "]\n}\n";
+    o.close();
+    for (auto &f : failures) warn("CacheFlex expectation failed: %s", f);
+    exitSimLoop(failures.empty() ? "cacheflex trace done" : "cacheflex trace done with failures",
+                failures.empty() ? 0 : 1);
+}
+
+// ------------------------------------------------------------------ SHA-256 (FIPS 180-4)
+namespace
+{
+const uint32_t K256[64] = {
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+inline uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+} // anonymous namespace
+
+void
+CacheFlexTraceDriver::shaInit()
+{
+    static const uint32_t h0[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                                   0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    for (int i = 0; i < 8; i++) sha.h[i] = h0[i];
+    sha.len = 0;
+    sha.n = 0;
 }
 
 void
-CacheFlexTraceDriver::processIssue()
+CacheFlexTraceDriver::shaBlock(const uint8_t *b)
 {
-    if (finished)
-        return;
-    if (!haveHead) {
-        if (fetch(head, headCmd)) {
-            head.seq = nextSeq++;
-            haveHead = true;
-        } else {
-            traceDone = true;
-        }
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) w[i] = (b[4 * i] << 24) | (b[4 * i + 1] << 16) | (b[4 * i + 2] << 8) | b[4 * i + 3];
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
     }
-    if (!haveHead) {
-        if (outstanding == 0 && !idleRequested) {
-            idleRequested = true;
-            l2->notifyWhenIdle([this] { finish("ok"); });
-        }
-        return;
+    uint32_t a = sha.h[0], bb = sha.h[1], c = sha.h[2], d = sha.h[3], e = sha.h[4], f = sha.h[5], g = sha.h[6],
+             h = sha.h[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t t1 = h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + K256[i] + w[i];
+        uint32_t t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & bb) ^ (a & c) ^ (bb & c));
+        h = g; g = f; f = e; e = d + t1; d = c; c = bb; bb = a; a = t1 + t2;
     }
-    if (headCmd->dep && outstanding > 0)
-        return;     // opDone() reschedules
-    if (outstanding >= params().max_outstanding)
-        return;
-    if (!l2->tryIssue(head))
-        return;     // the L2's retry callback reschedules
-    inflightCmd[head.seq] = headCmd;
-    outstanding++;
-    opsIssued++;
-    haveHead = false;
-    scheduleIssue();
+    sha.h[0] += a; sha.h[1] += bb; sha.h[2] += c; sha.h[3] += d;
+    sha.h[4] += e; sha.h[5] += f; sha.h[6] += g; sha.h[7] += h;
 }
 
 void
-CacheFlexTraceDriver::expectFail(const Cmd &c, uint64_t seq,
-                                 const std::string &msg)
+CacheFlexTraceDriver::shaUpdate(const uint8_t *d, size_t n)
 {
-    expectFailures++;
-    if (failureDetails.size() < 50) {
-        std::ostringstream s;
-        s << "line " << c.lineNo << " seq " << seq << " "
-          << opName(c.op.type) << ": " << msg;
-        failureDetails.push_back(s.str());
-        warn("CacheFlex expect failure: %s", s.str());
+    sha.len += n;
+    while (n--) {
+        sha.buf[sha.n++] = *d++;
+        if (sha.n == 64) { shaBlock(sha.buf); sha.n = 0; }
     }
 }
 
-void
-CacheFlexTraceDriver::opDone(uint64_t seq, Result &&res)
+std::string
+CacheFlexTraceDriver::shaFinal()
 {
-    auto it = inflightCmd.find(seq);
-    panic_if(it == inflightCmd.end(), "completion for unknown seq");
-    const Cmd &c = *it->second;
-    inflightCmd.erase(it);
-    outstanding--;
-    opsDone++;
-
-    if (res.err)
-        opErrors++;
-    if (res.err != c.expErr) {
-        expectFail(c, seq, std::string("err=") +
-                   (res.err ? errName(res.err) : "null") + " expected " +
-                   (c.expErr ? errName(c.expErr) : "null"));
-    } else if (c.hasExpRdata && !res.err && res.rdata != c.expRdata) {
-        expectFail(c, seq, "rdata=" + bytesToHexLE(res.rdata) +
-                   " expected " + bytesToHexLE(c.expRdata));
-    }
-    if (c.hasExpRd && res.hasRd && res.rd != c.expRd && res.err == c.expErr)
-        expectFail(c, seq, "rd=" + std::to_string(res.rd) + " expected " +
-                   std::to_string(c.expRd));
-
-    // Hash returned read data in program order.
-    pendingData[seq] = std::move(res.rdata);
-    while (!pendingData.empty() && pendingData.begin()->first == nextHashSeq) {
-        auto &d = pendingData.begin()->second;
-        sha.update(d.data(), d.size());
-        bytesHashed += d.size();
-        pendingData.erase(pendingData.begin());
-        nextHashSeq++;
-    }
-    scheduleIssue();
-}
-
-void
-CacheFlexTraceDriver::checkWatchdog()
-{
-    if (finished)
-        return;
-    if (opsDone == lastWatchdogDone) {
-        warn("CacheFlexTraceDriver watchdog: no progress for %llu cycles",
-             (unsigned long long)params().watchdog_cycles);
-        finish("watchdog");
-        return;
-    }
-    lastWatchdogDone = opsDone;
-    schedule(watchdogEvent, clockEdge(params().watchdog_cycles));
-}
-
-void
-CacheFlexTraceDriver::finish(const std::string &status)
-{
-    if (finished)
-        return;
-    finished = true;
-    finishTick = curTick();
-    if (watchdogEvent.scheduled())
-        deschedule(watchdogEvent);
-    writeReceipt(status);
-    if (status == "ok")
-        exitSimulationLoopClassic("cacheflex_trace_done", 0);
-    else
-        exitSimulationLoopClassic("cacheflex_" + status, 1);
-}
-
-void
-CacheFlexTraceDriver::writeReceipt(const std::string &status)
-{
-    std::ofstream f(params().receipt_file);
-    fatal_if(!f, "cannot write receipt %s", params().receipt_file);
-    const auto ctrs = l2->counterValues();
-    const auto extra = l2->extraValues();
-    uint64_t rdBytes = 0, wrBytes = 0;
-    for (auto &[n, v] : extra) {
-        if (n == "mem_read_bytes") rdBytes = v;
-        if (n == "mem_write_bytes") wrBytes = v;
-    }
-    uint64_t hits = 0, misses = 0;
-    for (auto &[n, v] : ctrs) {
-        if (n == "cache_hits") hits = v;
-        if (n == "cache_misses") misses = v;
-    }
-    const std::string trace = params().trace_name.empty()
-        ? params().trace_file : params().trace_name;
-    std::string digest = sha.hexdigest();
-
-    f << "{\n";
-    f << "  \"engine\": \"gem5\",\n";
-    f << "  \"vlen_bits\": " << l2->vlenBits() << ",\n";
-    f << "  \"mode\": \"" << jsonEscape(params().mode) << "\",\n";
-    f << "  \"trace\": \"" << jsonEscape(trace) << "\",\n";
-    f << "  \"trace_file\": \"" << jsonEscape(params().trace_file) << "\",\n";
-    f << "  \"mem_mode\": \"" << jsonEscape(params().mem_mode) << "\",\n";
-    f << "  \"status\": \"" << status << "\",\n";
-    f << "  \"ops_executed\": " << opsDone << ",\n";
-    f << "  \"ops_issued\": " << opsIssued << ",\n";
-    f << "  \"op_errors\": " << opErrors << ",\n";
-    f << "  \"cycles\": " << (finishTick / l2->clockPeriod()) << ",\n";
-    f << "  \"sim_ticks\": " << finishTick << ",\n";
-    f << "  \"clock_period_ticks\": " << l2->clockPeriod() << ",\n";
-    f << "  \"data_checksum_sha256\": \"" << digest << "\",\n";
-    f << "  \"data_bytes_hashed\": " << bytesHashed << ",\n";
-    f << "  \"dram_read_bytes\": " << rdBytes << ",\n";
-    f << "  \"dram_write_bytes\": " << wrBytes << ",\n";
-    f << "  \"l2_miss_rate\": ";
-    if (hits + misses)
-        f << std::setprecision(6) << (double)misses / (hits + misses);
-    else
-        f << "null";
-    f << ",\n  \"counters\": {";
-    for (size_t i = 0; i < ctrs.size(); i++)
-        f << (i ? ", " : "") << "\"" << ctrs[i].first << "\": "
-          << ctrs[i].second;
-    f << "},\n  \"extra_stats\": {";
-    for (size_t i = 0; i < extra.size(); i++)
-        f << (i ? ", " : "") << "\"" << extra[i].first << "\": "
-          << extra[i].second;
-    f << "},\n  \"expect_failures\": " << expectFailures << ",\n";
-    f << "  \"expect_failure_details\": [";
-    for (size_t i = 0; i < failureDetails.size(); i++)
-        f << (i ? ", " : "") << "\"" << jsonEscape(failureDetails[i]) << "\"";
-    f << "],\n";
-    f << "  \"addr_map\": \"mem_addr = trace_addr - " << std::hex
-      << "0x" << l2->physBase() << std::dec << " (memory size "
-      << l2->memSize() << " B)\"\n";
-    f << "}\n";
-    f.close();
-    inform("CacheFlexTraceDriver: %s, %llu ops, %llu expect failures, "
-           "receipt %s", status, (unsigned long long)opsDone,
-           (unsigned long long)expectFailures, params().receipt_file);
+    uint64_t bits = sha.len * 8;
+    uint8_t pad = 0x80;
+    shaUpdate(&pad, 1);
+    uint8_t z = 0;
+    while (sha.n != 56) shaUpdate(&z, 1);
+    uint8_t L[8];
+    for (int i = 0; i < 8; i++) L[i] = static_cast<uint8_t>(bits >> (56 - 8 * i));
+    shaUpdate(L, 8);
+    char out[65];
+    for (int i = 0; i < 8; i++) std::snprintf(out + 8 * i, 9, "%08x", sha.h[i]);
+    return std::string(out, 64);
 }
 
 } // namespace gem5

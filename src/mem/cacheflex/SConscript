@@ -1,12 +1,8 @@
-# -*- mode:python -*-
-# CacheFlex L2/SPM model + JSONL trace driver (see specs/GEM5_MODEL_SPEC.md)
-
 Import('*')
 
 SimObject('CacheFlex.py', sim_objects=['CacheFlexL2', 'CacheFlexTraceDriver'])
 
 Source('cacheflex_l2.cc')
 Source('cacheflex_trace_driver.cc')
-Source('cacheflex_util.cc')
 
-DebugFlag('CacheFlex')
+DebugFlag('CacheFlex', "CacheFlex L2/SPM model")
