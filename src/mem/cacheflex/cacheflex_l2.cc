@@ -501,7 +501,18 @@ CacheFlexL2::doSpmDealloc(bool preserve)
                 continue;  // untouched normal lines stay intact
             if (preserve && l.owner == me) {
                 const uint64_t off = cf::waySetToLogical(map, w, s);
-                sendWrite(spmBackingPtr + off, lineData(s, w));
+                const Addr dst = spmBackingPtr + off;
+                sendWrite(dst, lineData(s, w));  // write-through to memory
+                // Same effect on cached copies as SPM_WB: a resident normal
+                // line is updated in place and left clean (its dirty bit
+                // also stands for any L1D copy, which the spill
+                // invalidates); never allocates.
+                const int nw = findNormal(dst);
+                if (nw >= 0) {
+                    std::memcpy(lineData(setOf(dst), nw), lineData(s, w),
+                                cf::kL2LineBytes);
+                    lines[lineIndex(setOf(dst), nw)].dirty = false;
+                }
                 ++stats.dealloc_spills;
             }
             l = Line{};
