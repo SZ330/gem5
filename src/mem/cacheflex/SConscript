@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# CacheFlex gem5 model: CacheFlexL2 + CacheFlexTraceDriver.
+#
+# Contract constants (geometry, opcodes, fault subcodes, counter names) come
+# from the generated gem5_model/generated/cf_params.h of the enclosing
+# repository (scripts/gen_contracts.py); they are never copied by hand.
+# Override the location with CACHEFLEX_PARAMS_DIR if the tree is relocated.
+
+import os
+
+Import('*')
+
+_here = Dir('.').srcnode().abspath
+_params_dir = os.environ.get('CACHEFLEX_PARAMS_DIR') or os.path.normpath(
+    os.path.join(_here, '..', '..', '..', '..', '..', 'gem5_model',
+                 'generated'))
+if not os.path.isfile(os.path.join(_params_dir, 'cf_params.h')):
+    error('CacheFlex: cf_params.h not found in %s (run make contracts-check '
+          'or set CACHEFLEX_PARAMS_DIR)' % _params_dir)
+
+_inc = {'CPPPATH': [_params_dir]}
+
+SimObject('CacheFlex.py', sim_objects=['CacheFlexL2', 'CacheFlexTraceDriver'])
+
+Source('cacheflex_l2.cc', append=_inc)
+Source('trace_driver.cc', append=_inc)
+Source('cf_util.cc')
+
+DebugFlag('CacheFlex', 'CacheFlex L2/SPM model and trace driver')
