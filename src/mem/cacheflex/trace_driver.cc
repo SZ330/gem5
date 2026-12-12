@@ -157,9 +157,12 @@ CacheFlexTraceDriver::parseOp(const std::map<std::string, JsonValue> &m,
         }
         for (unsigned i = 0; i < n; ++i)
             s[i] = (i / 8 < b.size()) ? ((b[i / 8] >> (i % 8)) & 1) : 0;
-        for (size_t i = n; i < b.size() * 8; ++i)
-            fatal_if((b[i / 8] >> (i % 8)) & 1,
-                     "%s: '%s' has bits beyond %u bytes", where(), k, n);
+        // (fatal_if pastes its condition into the format: keep '%' out)
+        for (size_t i = n; i < b.size() * 8; ++i) {
+            const bool extra = (b[i / 8] >> (i & 7)) & 1;
+            fatal_if(extra, "%s: '%s' has bits beyond %u bytes", where(), k,
+                     n);
+        }
         return s;
     };
     auto need = [&](const char *k) {
@@ -189,8 +192,9 @@ CacheFlexTraceDriver::parseOp(const std::map<std::string, JsonValue> &m,
             wd = bytesOf("wdata");
         op.size = has("size") ? unsigned(u64("size"))
                               : (wd.empty() ? 8u : unsigned(wd.size()));
-        fatal_if(op.size == 0 || op.size > 64 ||
-                     (op.addr % 64) + op.size > 64,
+        const bool bad_size = op.size == 0 || op.size > 64 ||
+                              (op.addr & 63) + op.size > 64;
+        fatal_if(bad_size,
                  "%s: access of %u bytes at %#x must stay inside one 64 B "
                  "line", where(), op.size, op.addr);
         if (wr) {
@@ -269,12 +273,14 @@ CacheFlexTraceDriver::parseOp(const std::map<std::string, JsonValue> &m,
                       : OpType::SpmDeallocDiscard;
         need("way_mask");
         op.wayMask = u64("way_mask");
-        // way_mask is rs1: bit 8 is the preserve flag, which the op name
-        // already states; a contradicting bit is a trace error.
-        fatal_if(op.type == OpType::SpmDeallocDiscard &&
+        // way_mask is rs1 without the preserve flag rs1[8], which the op
+        // name supplies: a dealloc way_mask with bit 8 set is a malformed
+        // trace. Higher bits (>= 9 for dealloc, >= 8 for alloc) pass
+        // through and raise ILLEGAL_BITMAP in the model.
+        fatal_if(op.type != OpType::SpmAlloc &&
                      cf::kSpmDeallocRs1Preserve.get(op.wayMask),
-                 "%s: SPM_DEALLOC_DISCARD way_mask sets the preserve bit 8",
-                 where());
+                 "%s: %s way_mask sets bit 8 (the preserve flag is given "
+                 "by the op name)", where(), name);
     } else if (name == "MEM_PRELOAD") {
         op.type = OpType::MemPreload;
         need("addr");

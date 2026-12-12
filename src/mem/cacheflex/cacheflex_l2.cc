@@ -898,7 +898,7 @@ CacheFlexL2::issueDealloc(const CfOp &op, Tick t, bool preserve)
     const uint64_t req = cf::kSpmDeallocRs1WayBitmap.get(rs1);
     const uint64_t wm = wayMap();
     // rs1[8] is the preserve flag (carried by the op type; the driver
-    // rejects a contradicting bit); any rs1 bit above bit 8 is illegal.
+    // rejects a way_mask with bit 8 set); any rs1 bit above 8 is illegal.
     // ILLEGAL_BITMAP is checked before BACKING_INVALID.
     const bool legal = cf::kSpmDeallocRs1Reserved.get(rs1) == 0 &&
                        req != 0 && (req & ~wm) == 0;
@@ -988,7 +988,9 @@ CacheFlexL2::issuePreload(const CfOp &op, Tick t)
         return false;
     const Addr a0 = op.addr;
     const uint64_t n = op.preloadBytes;
-    fatal_if(a0 % 8 || n % 8, "MEM_PRELOAD needs 8 B alignment (line %u)",
+    // (fatal_if pastes its condition into the format: keep '%' out of it)
+    const bool misaligned = (a0 | n) & 7;
+    fatal_if(misaligned, "MEM_PRELOAD needs 8 B alignment (line %u)",
              op.lineNo);
     fatal_if(a0 < memBase || a0 + n > memBase + memSize,
              "MEM_PRELOAD range outside memory (line %u)", op.lineNo);
