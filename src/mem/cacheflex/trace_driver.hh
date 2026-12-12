@@ -57,6 +57,8 @@ class CacheFlexTraceDriver : public ClockedObject,
     const unsigned maxInflight;
 
     std::vector<CfOp> ops;
+    bool sawHeader = false;
+    uint64_t headerSeed = 0;  ///< trace header {"seed": N}
     size_t nextIdx = 0;
     unsigned inflight = 0;
     uint64_t opsExecuted = 0;

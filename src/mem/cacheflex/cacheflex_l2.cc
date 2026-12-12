@@ -897,9 +897,11 @@ CacheFlexL2::issueDealloc(const CfOp &op, Tick t, bool preserve)
     const uint64_t rs1 = op.wayMask;
     const uint64_t req = cf::kSpmDeallocRs1WayBitmap.get(rs1);
     const uint64_t wm = wayMap();
-    // The trace op name carries the preserve flag; any other rs1 bit set
-    // (bits >= 8) makes the request illegal.
-    const bool legal = (rs1 >> 8) == 0 && req != 0 && (req & ~wm) == 0;
+    // rs1[8] is the preserve flag (carried by the op type; the driver
+    // rejects a contradicting bit); any rs1 bit above bit 8 is illegal.
+    // ILLEGAL_BITMAP is checked before BACKING_INVALID.
+    const bool legal = cf::kSpmDeallocRs1Reserved.get(rs1) == 0 &&
+                       req != 0 && (req & ~wm) == 0;
     if (!legal) {
         const std::string e = faultName(cf::SpmFault::ILLEGAL_BITMAP);
         setFault(e);

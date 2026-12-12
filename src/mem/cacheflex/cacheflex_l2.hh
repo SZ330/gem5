@@ -77,6 +77,12 @@ class CacheFlexL2 : public ClockedObject
 
     unsigned vlenBits() const { return vlen; }
 
+    /** True iff [a, a + n) lies inside the backing memory. */
+    bool inMemory(Addr a, uint64_t n) const
+    {
+        return a >= memBase && n <= memSize && a - memBase <= memSize - n;
+    }
+
     /** Architectural SPM CSR values (for the receipt). */
     uint64_t csrSpmCtl() const { return spmCtl; }
     uint64_t csrSpmBase() const { return spmBase; }

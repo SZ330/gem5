@@ -197,7 +197,8 @@ CacheFlexTraceDriver::parseOp(const std::map<std::string, JsonValue> &m,
             fatal_if(wd.size() > op.size, "%s: wdata longer than size",
                      where());
             if (wd.empty())
-                wd = patternBytes(has("seed") ? u64("seed") : op.addr,
+                wd = patternBytes(has("seed") ? u64("seed")
+                                              : op.addr + headerSeed * 0x9E3779B97F4A7C15ULL,
                                   op.size);
             wd.resize(op.size, 0);
             op.hasWdata = true;
@@ -214,7 +215,8 @@ CacheFlexTraceDriver::parseOp(const std::map<std::string, JsonValue> &m,
             std::vector<uint8_t> wd =
                 has("wdata") ? bytesOf("wdata")
                 : patternBytes(has("seed") ? u64("seed")
-                                           : op.spmOff ^ 0x5350ULL,
+                                           : (op.spmOff ^ 0x5350ULL) +
+                                                 headerSeed * 0x9E3779B97F4A7C15ULL,
                                span);
             fatal_if(wd.size() > span, "%s: wdata longer than the %u B span",
                      where(), span);
@@ -267,18 +269,40 @@ CacheFlexTraceDriver::parseOp(const std::map<std::string, JsonValue> &m,
                       : OpType::SpmDeallocDiscard;
         need("way_mask");
         op.wayMask = u64("way_mask");
+        // way_mask is rs1: bit 8 is the preserve flag, which the op name
+        // already states; a contradicting bit is a trace error.
+        fatal_if(op.type == OpType::SpmDeallocDiscard &&
+                     cf::kSpmDeallocRs1Preserve.get(op.wayMask),
+                 "%s: SPM_DEALLOC_DISCARD way_mask sets the preserve bit 8",
+                 where());
     } else if (name == "MEM_PRELOAD") {
         op.type = OpType::MemPreload;
         need("addr");
         need("bytes");
         op.addr = u64("addr");
         op.preloadBytes = u64("bytes");
-        op.seed = has("seed") ? u64("seed") : 0;
+        op.seed = has("seed") ? u64("seed") : headerSeed;
     } else if (name == "FENCE") {
         op.type = OpType::Fence;
     } else {
         fatal("%s: unknown op '%s'", where(), name);
     }
+
+    // Every trace address must lie inside the backing memory
+    // ([0x80000000, 0x90000000) with run_gem5.py).
+    auto inMem = [&](Addr a, uint64_t n, const char *what) {
+        fatal_if(!l2->inMemory(a, n),
+                 "%s: %s %#x (+%llu B) outside backing memory", where(), what,
+                 a, (unsigned long long)n);
+    };
+    if (op.type == OpType::CacheRd || op.type == OpType::CacheWr)
+        inMem(op.addr, op.size, "addr");
+    else if (op.type == OpType::SpmCp)
+        inMem(op.addr, op.bytes, "src_addr");
+    else if (op.type == OpType::SpmWb)
+        inMem(op.addr, op.bytes, "dst_addr");
+    else if (op.type == OpType::MemPreload)
+        inMem(op.addr, op.preloadBytes, "addr");
 
     op.dep = has("dep") && u64("dep") != 0;
     op.noHash = has("nohash") && u64("nohash") != 0;
@@ -321,6 +345,30 @@ CacheFlexTraceDriver::loadTrace()
             continue;  // blank lines and '#' comments are skipped
         if (!parseFlatJson(text, m, err))
             fatal("%s:%u: %s", traceFile, lineNo, err);
+        if (!m.count("op")) {
+            // Optional trace header (first object only): {"seed": N} sets
+            // the default seed of MEM_PRELOAD and pattern CACHE_WR/SPM_ST.
+            fatal_if(!ops.empty() || sawHeader,
+                     "%s:%u: object without 'op' (only allowed as the "
+                     "first line, as the trace header)", traceFile, lineNo);
+            for (const auto &kv : m)
+                fatal_if(kv.first != "seed" && kv.first != "note" &&
+                             kv.first != "comment" && kv.first != "tag",
+                         "%s:%u: unknown trace header field '%s'",
+                         traceFile, lineNo, kv.first);
+            sawHeader = true;
+            if (m.count("seed")) {
+                const JsonValue &v = m.at("seed");
+                char *end = nullptr;
+                headerSeed = std::strtoull(v.text.c_str(), &end,
+                                           v.kind == JsonValue::String ? 0
+                                                                       : 10);
+                fatal_if(v.kind == JsonValue::Bool ||
+                             v.kind == JsonValue::Null || !end || *end,
+                         "%s:%u: bad header seed", traceFile, lineNo);
+            }
+            continue;
+        }
         ops.push_back(parseOp(m, lineNo, ops.size()));
     }
     fatal_if(ops.empty(), "trace %s has no commands", traceFile);
