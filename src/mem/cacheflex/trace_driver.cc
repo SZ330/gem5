@@ -473,7 +473,6 @@ CacheFlexTraceDriver::cfOpComplete(CfResult &&res)
         CfResult &f = faultLog[res.seq];
         f.seq = res.seq;
         f.err = res.err;
-        f.hasTval = res.hasTval;
         f.tval = res.tval;
     }
     if (op.hasExpectErr) {
@@ -598,7 +597,8 @@ CacheFlexTraceDriver::finish()
     }
     o << "},\n";
     // One entry per faulting op in trace order: op index, trace line,
-    // subcode and the mtval/stval an spm_fault writes (null otherwise).
+    // subcode and the mtval/stval the fault writes (0 for illegal-
+    // instruction). An empty list when nothing faults.
     o << "  \"fault_log\": [";
     first = true;
     for (const auto &kv : faultLog) {
@@ -607,12 +607,8 @@ CacheFlexTraceDriver::finish()
         o << (first ? "\n" : ",\n") << "    {\"op_index\": " << f.seq
           << ", \"line\": " << op.lineNo << ", \"op\": \""
           << opTypeName(op.type) << "\", \"err\": \"" << jsonEscape(f.err)
-          << "\", \"tval\": ";
-        if (f.hasTval)
-            o << "\"0x" << std::hex << f.tval << std::dec << "\"";
-        else
-            o << "null";
-        o << "}";
+          << "\", \"tval\": \"0x" << std::hex << f.tval << std::dec
+          << "\"}";
         first = false;
     }
     o << (first ? "" : "\n  ") << "],\n";

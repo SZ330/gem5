@@ -280,7 +280,6 @@ CacheFlexL2::setFault(CfResult &res, const std::string &fault, uint64_t tval)
     spmCtl |= 1ULL << cf::spmFaultFlagBit(*f);
     ++stats.spm_faults;
     res.err = fault;
-    res.hasTval = true;
     res.tval = tval;
     DPRINTF(CacheFlex, "spm_fault %s tval %#x\n", fault, tval);
 }
@@ -829,8 +828,10 @@ CacheFlexL2::issueConfig(const CfOp &op, Tick t)
             spmBacking = op.cfgValue;
             break;
           default:
-            // selector > 3: illegal-instruction (not an spm_fault).
+            // selector > 3: illegal-instruction (not an spm_fault), whose
+            // mtval/stval is frozen at 0.
             res.err = "ILLEGAL_INSTRUCTION";
+            res.tval = 0;
             occupy(t, 1);
             complete(std::move(res), clockEdge(Cycles(1)));
             return true;
