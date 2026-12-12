@@ -273,13 +273,16 @@ CacheFlexL2::readInFlight(Addr lineAddr) const
 }
 
 void
-CacheFlexL2::setFault(const std::string &fault)
+CacheFlexL2::setFault(CfResult &res, const std::string &fault, uint64_t tval)
 {
     auto f = cf::spmFaultFromName(fault);
     panic_if(!f, "unknown spm_fault subcode %s", fault);
     spmCtl |= 1ULL << cf::spmFaultFlagBit(*f);
     ++stats.spm_faults;
-    DPRINTF(CacheFlex, "spm_fault %s\n", fault);
+    res.err = fault;
+    res.hasTval = true;
+    res.tval = tval;
+    DPRINTF(CacheFlex, "spm_fault %s tval %#x\n", fault, tval);
 }
 
 std::string
@@ -648,8 +651,7 @@ CacheFlexL2::issueSpm(const CfOp &op, Tick t)
 
     const std::string err = checkSpmAccess(op.spmOff, span, 0, false);
     if (!err.empty()) {
-        setFault(err);
-        res.err = err;
+        setFault(res, err, op.spmOff);
         occupy(t, 1);
         complete(std::move(res), clockEdge(Cycles(1)));
         return true;
@@ -714,8 +716,7 @@ CacheFlexL2::issueBridgeCp(const CfOp &op, Tick t)
     const std::string err = checkSpmAccess(op.spmOff, cf::kBridgeBytes,
                                            op.addr, true);
     if (!err.empty()) {
-        setFault(err);
-        res.err = err;
+        setFault(res, err, op.spmOff);
         occupy(t, 1);
         complete(std::move(res), clockEdge(Cycles(1)));
         return true;
@@ -764,8 +765,7 @@ CacheFlexL2::issueBridgeWb(const CfOp &op, Tick t)
     const std::string err = checkSpmAccess(op.spmOff, cf::kBridgeBytes,
                                            op.addr, true);
     if (!err.empty()) {
-        setFault(err);
-        res.err = err;
+        setFault(res, err, op.spmOff);
         occupy(t, 1);
         complete(std::move(res), clockEdge(Cycles(1)));
         return true;
@@ -872,9 +872,7 @@ CacheFlexL2::issueAlloc(const CfOp &op, Tick t)
                        req < (1ULL << kWays) && (req & wm) == 0 &&
                        uint64_t(std::popcount(wm | req)) <= cf::kL2MaxSpmWays;
     if (!legal) {
-        const std::string e = faultName(cf::SpmFault::ILLEGAL_BITMAP);
-        setFault(e);
-        res.err = e;
+        setFault(res, faultName(cf::SpmFault::ILLEGAL_BITMAP), rs1);
     } else {
         // No bulk flush: ways convert lazily on first SPM touch.
         spmCtl = (spmCtl & ~cf::spm_ctl::WAY_MAP.mask()) |
@@ -894,70 +892,61 @@ CacheFlexL2::issueDealloc(const CfOp &op, Tick t, bool preserve)
         return false;  // drain pending SPM / bridge operations
     CfResult res;
     res.seq = op.seq;
-    const uint64_t rs1 = op.wayMask;
+    // rs1[8] is the preserve flag, carried by the op type (the driver
+    // rejects a way_mask with bit 8 set); rs1 bits above 8 pass through.
+    const uint64_t rs1 =
+        op.wayMask | cf::kSpmDeallocRs1Preserve.put(preserve ? 1 : 0);
     const uint64_t req = cf::kSpmDeallocRs1WayBitmap.get(rs1);
     const uint64_t wm = wayMap();
-    // rs1[8] is the preserve flag (carried by the op type; the driver
-    // rejects a way_mask with bit 8 set); any rs1 bit above 8 is illegal.
-    // ILLEGAL_BITMAP is checked before BACKING_INVALID.
-    const bool legal = cf::kSpmDeallocRs1Reserved.get(rs1) == 0 &&
-                       req != 0 && (req & ~wm) == 0;
-    if (!legal) {
-        const std::string e = faultName(cf::SpmFault::ILLEGAL_BITMAP);
-        setFault(e);
-        res.err = e;
+    const uint16_t owner = uint16_t(ownerId());
+    // Slots spilled by preserve: live X slots of OWNER_ID in returned ways.
+    auto spills = [&](unsigned s, unsigned w) {
+        const Line &l = line(s, w);
+        return preserve && l.isSpm && l.owner == owner;
+    };
+
+    // Frozen rules (ISA_ABI_SPEC §2), via the registry reference helpers:
+    // ILLEGAL_BITMAP, then (preserve) BACKING_INVALID for a zero or
+    // misaligned spm_backing_ptr or a spill target outside the modelled
+    // DRAM range (gem5's stand-in for the PMA/PMP write check). Every check
+    // runs before any side effect.
+    bool targetsOk = true;
+    if (preserve && !cf::deallocBitmapIllegal(rs1, wm)) {
+        for (unsigned w = 0; targetsOk && w < kWays; ++w) {
+            if (!((req >> w) & 1))
+                continue;
+            for (unsigned s = 0; s < kSets; ++s) {
+                if (spills(s, w) &&
+                    !cf::spillTargetInRange(spmBacking,
+                                            cf::spmLogicalOff(wm, w, s),
+                                            memBase, memSize)) {
+                    targetsOk = false;
+                    break;
+                }
+            }
+        }
+    }
+    if (auto f = cf::deallocFault(rs1, wm, spmBacking, targetsOk)) {
+        setFault(res, faultName(*f),
+                 cf::deallocFaultTval(*f, rs1, spmBacking));
         occupy(t, 1);
         complete(std::move(res), clockEdge(serializeLatency));
         return true;
     }
 
-    const uint16_t owner = uint16_t(ownerId());
-    auto rankOf = [wm](unsigned w) {
-        return unsigned(std::popcount(wm & ((1ULL << w) - 1)));
-    };
-    if (preserve) {
-        // Validate every spill target before any side effect.
-        bool valid = spmBacking != 0 && spmBacking % kLine == 0;
-        for (unsigned w = 0; valid && w < kWays; ++w) {
-            if (!((req >> w) & 1))
-                continue;
-            for (unsigned s = 0; s < kSets; ++s) {
-                const Line &l = line(s, w);
-                if (!(l.isSpm && l.owner == owner))
-                    continue;
-                const unsigned __int128 a = (unsigned __int128)spmBacking +
-                    uint64_t(rankOf(w)) * kWayBytes + uint64_t(s) * kLine;
-                if (a < memBase || a + kLine > (unsigned __int128)memBase +
-                                                   memSize) {
-                    valid = false;
-                    break;
-                }
-            }
-        }
-        if (!valid) {
-            const std::string e = faultName(cf::SpmFault::BACKING_INVALID);
-            setFault(e);
-            res.err = e;
-            occupy(t, 1);
-            complete(std::move(res), clockEdge(serializeLatency));
-            return true;
-        }
-    }
-
-    uint64_t spills = 0;
+    uint64_t nSpilled = 0;
     for (unsigned w = 0; w < kWays; ++w) {
         if (!((req >> w) & 1))
             continue;
-        // logical_off uses the WAY_MAP in effect before clearing (§2).
-        const uint64_t rankBase = uint64_t(rankOf(w)) * kWayBytes;
         for (unsigned s = 0; s < kSets; ++s) {
             Line &l = line(s, w);
             if (!l.isSpm)
                 continue;  // untouched normal lines stay intact
-            if (preserve && l.owner == owner) {
-                postWrite(spmBacking + rankBase + uint64_t(s) * kLine,
+            if (spills(s, w)) {
+                // logical_off uses the WAY_MAP in effect before clearing.
+                postWrite(spmBacking + cf::spmLogicalOff(wm, w, s),
                           lineData(s, w), kLine, t);
-                ++spills;
+                ++nSpilled;
                 ++stats.dealloc_spills;
             }
             l = Line();
@@ -967,7 +956,7 @@ CacheFlexL2::issueDealloc(const CfOp &op, Tick t, bool preserve)
     spmCtl &= ~cf::spm_ctl::WAY_MAP.put(req);
 
     res.hasRd = true;
-    res.rd = spills;
+    res.rd = nSpilled;
     const unsigned sweep = unsigned(kSets) * unsigned(std::popcount(req));
     occupy(t, sweep);
     deallocDraining = true;

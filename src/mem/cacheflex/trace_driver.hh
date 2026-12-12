@@ -75,6 +75,8 @@ class CacheFlexTraceDriver : public ClockedObject,
     uint64_t failures = 0;
     std::vector<std::string> failureMsgs;
     std::map<std::string, uint64_t> faultsSeen;
+    /** Faulting ops by op index (receipt fault_log): seq -> result. */
+    std::map<uint64_t, cacheflex_model::CfResult> faultLog;
 
     bool finished = false;
     EventFunctionWrapper issueEvent;

@@ -90,6 +90,8 @@ struct CfResult
 {
     uint64_t seq = 0;
     std::string err;            ///< "" = no fault, else subcode name
+    bool hasTval = false;       ///< spm_fault: mtval/stval was written
+    uint64_t tval = 0;          ///< spm_off, rs1 or spm_backing_ptr
     bool hasRdata = false;
     std::vector<uint8_t> rdata;
     bool hasRd = false;

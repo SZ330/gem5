@@ -198,7 +198,8 @@ class CacheFlexL2 : public ClockedObject
     bool slotLocation(uint64_t slotOff, unsigned &set, unsigned &way) const;
 
     bool readInFlight(Addr lineAddr) const;
-    void setFault(const std::string &fault);
+    /** Raise spm_fault `fault` on `res`: sticky flag, count, tval. */
+    void setFault(CfResult &res, const std::string &fault, uint64_t tval);
     std::string checkSpmAccess(uint64_t off, unsigned span,
                                Addr regAddr, bool bridge) const;
     /** Make slot (set,way) an X slot owned by the current owner. */

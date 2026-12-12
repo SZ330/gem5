@@ -468,8 +468,14 @@ CacheFlexTraceDriver::cfOpComplete(CfResult &&res)
     const std::string where =
         "line " + std::to_string(op.lineNo) + " " + opTypeName(op.type);
 
-    if (!res.err.empty())
+    if (!res.err.empty()) {
         ++faultsSeen[res.err];
+        CfResult &f = faultLog[res.seq];
+        f.seq = res.seq;
+        f.err = res.err;
+        f.hasTval = res.hasTval;
+        f.tval = res.tval;
+    }
     if (op.hasExpectErr) {
         ++checksDone;
         const std::string got = res.err.empty() ? "NONE" : res.err;
@@ -591,6 +597,25 @@ CacheFlexTraceDriver::finish()
         first = false;
     }
     o << "},\n";
+    // One entry per faulting op in trace order: op index, trace line,
+    // subcode and the mtval/stval an spm_fault writes (null otherwise).
+    o << "  \"fault_log\": [";
+    first = true;
+    for (const auto &kv : faultLog) {
+        const CfResult &f = kv.second;
+        const CfOp &op = ops.at(f.seq);
+        o << (first ? "\n" : ",\n") << "    {\"op_index\": " << f.seq
+          << ", \"line\": " << op.lineNo << ", \"op\": \""
+          << opTypeName(op.type) << "\", \"err\": \"" << jsonEscape(f.err)
+          << "\", \"tval\": ";
+        if (f.hasTval)
+            o << "\"0x" << std::hex << f.tval << std::dec << "\"";
+        else
+            o << "null";
+        o << "}";
+        first = false;
+    }
+    o << (first ? "" : "\n  ") << "],\n";
     o << "  \"checks\": " << checksDone << ",\n";
     o << "  \"check_failures\": " << failures << ",\n";
     o << "  \"failure_messages\": [";
