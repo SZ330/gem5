@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# CacheFlex L2/SPM + trace driver (gem5 half of the CacheFlex project).
+# Constants come from the generated header gem5_model/generated/cf_params.h
+# (scripts/gen_contracts.py; source: contracts/interface_registry.json).
+import os
+
+Import('*')
+
+_cf_gen = os.path.normpath(os.path.join(
+    Dir('.').srcnode().abspath, '..', '..', '..', '..', '..',
+    'gem5_model', 'generated'))
+if not os.path.exists(os.path.join(_cf_gen, 'cf_params.h')):
+    # a silently-missing CacheFlex model would let `make gem5-build` (G3) pass without it
+    raise SystemExit("CacheFlex: %s/cf_params.h not found; run scripts/gen_contracts.py --write" % _cf_gen)
+
+SimObject('CacheFlex.py', sim_objects=['CacheFlexL2', 'CacheFlexTraceDriver'])
+
+# Mirror the generated header into the build tree so that every translation
+# unit (including the generated param wrappers) can include it as
+# "mem/cacheflex/cf_params.h"; SCons tracks the dependency on the original.
+env.Command('cf_params.h', File(os.path.join(_cf_gen, 'cf_params.h')),
+            Copy('$TARGET', '$SOURCE'))
+
+Source('cacheflex_l2.cc')
+Source('trace_driver.cc')
+
+DebugFlag('CacheFlex', "CacheFlex L2/SPM model and trace driver")
